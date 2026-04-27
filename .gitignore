@@ -5,6 +5,9 @@ __pycache__
 output/
 
 # My venv + files
-iot-analysis/ 
-to_scan/
+iot-analysis/
+has_connectivity/
+no_connectivity/
 
+# MaxMind GeoIP (Don't believe I'm allowed to share due to license agreement)
+geoip/

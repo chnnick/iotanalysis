@@ -163,7 +163,6 @@ def run_pipeline(
 
 
 def print_summary_tables(df: pd.DataFrame, output_dir: Path):
-    """Generate and print IMC'19-style summary tables, save as CSVs."""
     output_dir.mkdir(parents=True, exist_ok=True)
 
     # ── Save full results ──
@@ -247,6 +246,14 @@ def print_summary_tables(df: pd.DataFrame, output_dir: Path):
             )
             .reset_index()
             .sort_values("total_bytes", ascending=False)
+        )
+
+        unknown_ips_str = (
+            ", ".join(sorted(df.loc[df["country_code"] == "XX", "ip"].unique()))
+            if (df["country_code"] == "XX").any() else ""
+        )
+        country_summary["unknown_ips"] = country_summary["country_code"].apply(
+            lambda c: unknown_ips_str if c == "XX" else ""
         )
 
         print(country_summary.to_string(index=False))

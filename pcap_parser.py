@@ -8,6 +8,8 @@ Reads a pcap file and extracts:
   - TLS ClientHello SNI fields (IP → domain)
   - SLD (second-level domain) for each destination via tldextract
 
+IMPORTANT: Assumes that the device IP pattern is 172.30.*.3
+
 Returns a list of dicts, one per unique destination IP, with domain resolution
 and traffic volume stats.
 """
@@ -42,6 +44,7 @@ def _is_private_ip(ip_str: str) -> bool:
     )
 
 
+# Assumes that the device IP pattern is 172.30.*.3
 def _is_device_ip(ip_str: str) -> bool:
     """Check if an IP matches the device source pattern 172.30.*.3."""
     parts = ip_str.split(".")
@@ -56,15 +59,18 @@ def _parse_dns(udp_data: bytes, dns_map: dict):
         dns = dpkt.dns.DNS(udp_data)
         if dns.qr != dpkt.dns.DNS_R:  # Only responses
             return
-        # Get the query name as fallback
+        # Some DNS implementations leave rr.name blank; the question section
+        # always carries the original queried hostname, so use it as a fallback.
         qname = dns.qd[0].name if dns.qd else None
         for rr in dns.an:
             if rr.type == dpkt.dns.DNS_A:
                 try:
                     resolved_ip = socket.inet_ntoa(rr.rdata)
-                    # Prefer the RR name, fall back to query name
                     domain = rr.name or qname
                     if domain:
+                        # One IP can legitimately map to multiple names (CDN endpoints
+                        # shared across services), so accumulate all names as a set
+                        # and pick one deterministically later.
                         dns_map.setdefault(resolved_ip, set()).add(domain)
                 except (socket.error, ValueError):
                     pass
@@ -87,24 +93,28 @@ def _parse_http_host(tcp_data: bytes) -> str | None:
 def _parse_tls_sni(tcp_data: bytes) -> str | None:
     """Extract Server Name Indication from a TLS ClientHello."""
     try:
-        # Check for TLS handshake record (content type 0x16)
+        # 0x16 is the TLS record content type for Handshake. Checking this byte
+        # first avoids the overhead of dpkt parsing on non-TLS TCP segments.
         if len(tcp_data) < 6 or tcp_data[0] != 0x16:
             return None
 
         records, _ = dpkt.ssl.tls_multi_factory(tcp_data)
         for record in records:
-            # Handshake record type = 22, ClientHello msg type = 1
+            # record.type == 22 is the Handshake content type; data[0] == 1 is
+            # the ClientHello message type (the only message that carries SNI).
             if record.type == 22 and len(record.data) > 0 and record.data[0] == 1:
                 handshake = dpkt.ssl.TLSHandshake(record.data)
                 ch = handshake.data
                 if hasattr(ch, "extensions"):
                     for ext_type, ext_data in ch.extensions:
-                        if ext_type == 0x00:  # SNI extension
-                            # SNI format: 2-byte list len, then entries of
-                            # 1-byte type + 2-byte name len + name
+                        if ext_type == 0x00:  # SNI extension (RFC 6066)
+                            # Binary layout of the SNI extension data:
+                            #   [0:2]  ServerNameList length (2 bytes, big-endian)
+                            #   [2]    NameType (0x00 = host_name)
+                            #   [3:5]  HostName length (2 bytes, big-endian)
+                            #   [5:]   HostName (ASCII string)
                             if len(ext_data) < 5:
                                 continue
-                            # Skip list length (2 bytes), type (1 byte), name length (2 bytes)
                             name_len = int.from_bytes(ext_data[3:5], "big")
                             sni = ext_data[5 : 5 + name_len].decode(
                                 "ascii", errors="ignore"
@@ -179,7 +189,9 @@ def parse_pcap(pcap_path: str) -> list[dict]:
                 src_ip = socket.inet_ntoa(ip_pkt.src)
                 dst_ip = socket.inet_ntoa(ip_pkt.dst)
 
-                # --- Always parse DNS responses (even from gateway) ---
+                # DNS is parsed before the device-IP filter because responses come
+                # FROM the gateway (or upstream resolver), not from the device itself.
+                # Filtering by src_ip first would silently discard all DNS mappings.
                 if isinstance(ip_pkt.data, dpkt.udp.UDP):
                     udp = ip_pkt.data
                     if udp.sport == 53 or udp.dport == 53:
@@ -229,15 +241,18 @@ def parse_pcap(pcap_path: str) -> list[dict]:
         domain_full = None
         method = "unresolved"
 
-        # Priority 1: DNS response mapping
+        # Resolution priority: DNS > TLS SNI > HTTP Host.
+        # DNS is ground truth — the device explicitly asked for this mapping.
+        # SNI is next because it identifies the intended hostname even for HTTPS.
+        # HTTP Host is last: it's plaintext and may lag behind a DNS CNAME chain.
         if ip_addr in dns_map:
-            domain_full = sorted(dns_map[ip_addr])[0]  # Alphabetical for consistency
+            # Multiple names can map to one IP (e.g. via CNAMEs); sort for
+            # deterministic output across runs rather than relying on set order.
+            domain_full = sorted(dns_map[ip_addr])[0]
             method = "dns"
-        # Priority 2: TLS SNI
         elif ip_addr in tls_snis:
             domain_full = tls_snis[ip_addr]
             method = "tls_sni"
-        # Priority 3: HTTP Host
         elif ip_addr in http_hosts:
             domain_full = http_hosts[ip_addr]
             method = "http_host"

@@ -96,7 +96,10 @@ def load_manufacturer_domains(config_path: str | Path) -> dict[str, list[str]]:
         return {}
 
     with open(config_path) as f:
-        return json.load(f)
+        content = f.read().strip()
+    if not content:
+        return {}
+    return json.loads(content)
 
 
 def classify(results: list[dict], device_name: str,
@@ -123,7 +126,11 @@ def classify(results: list[dict], device_name: str,
     if device_name in mfr_domains:
         first_party_slds = set(mfr_domains[device_name])
     else:
-        # Strip trailing -N and try again
+        # Folder names include a replication index (e.g. "s-applehomepod-1"),
+        # but the config key is the base name ("s-applehomepod"). rsplit with
+        # maxsplit=1 splits only at the rightmost "-", so a name like
+        # "s-echodot-gen2-1" correctly becomes "s-echodot-gen2" rather than
+        # stripping a meaningful segment.
         base_name = "-".join(device_name.rsplit("-", 1)[:-1]) if "-" in device_name else device_name
         if base_name in mfr_domains:
             first_party_slds = set(mfr_domains[base_name])
@@ -141,11 +148,17 @@ def classify(results: list[dict], device_name: str,
         elif sld in SUPPORT_SLDS:
             r["party"] = "support"
 
-        # Priority 3: known third-party (trackers/ads)
+        # Priority 3: known third-party (trackers/ads).
+        # Must come before the org-name heuristic: Google's ad domains
+        # (doubleclick.net) would otherwise match "google" in cloud_keywords
+        # and be misclassified as support.
         elif sld in KNOWN_THIRD_PARTY_SLDS:
             r["party"] = "third"
 
-        # Priority 4: check if org name suggests support party
+        # Priority 4: fuzzy fallback on whois org name.
+        # Only reached when the SLD isn't in any explicit set — org names are
+        # noisier signals than domains, so explicit sets take precedence.
+        # The empty-string default handles the --skip-enrich case gracefully.
         elif _org_looks_like_support(r.get("organization", "")):
             r["party"] = "support"
 
