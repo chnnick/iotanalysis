@@ -1,0 +1,6 @@
+dpkt
+tldextract
+cymruwhois
+ipwhois
+pandas
+geoip2

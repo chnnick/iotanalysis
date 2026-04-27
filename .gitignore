@@ -1,0 +1,10 @@
+# future venv
+.venv
+__pycache__
+.tld_cache
+output/
+
+# My venv + files
+iot-analysis/ 
+to_scan/
+
